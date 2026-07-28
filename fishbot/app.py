@@ -1,21 +1,19 @@
 from __future__ import annotations
 
-import hashlib
 import os
 import random
-import sqlite3
 import time
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Optional
-from urllib.parse import quote
 
 from fastapi import FastAPI, Query
 from fastapi.responses import PlainTextResponse
+from psycopg import Connection
+from psycopg.rows import dict_row
+import psycopg
 
-APP_DIR = Path(__file__).resolve().parent
-DB_PATH = Path(os.getenv("FISHBOT_DB", APP_DIR / "fishbot.db"))
-COOLDOWN_SECONDS = int(os.getenv("FISHBOT_COOLDOWN", "40"))
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+COOLDOWN_SECONDS = int(os.getenv("FISHBOT_COOLDOWN", "15"))
 
 app = FastAPI(title="StreamElements Fish Bot", version="1.0.0")
 
@@ -171,38 +169,41 @@ JUNK: list[CatchItem] = [
 assert len(FISH) == 100, f"Expected 100 fish, found {len(FISH)}"
 
 
-def db() -> sqlite3.Connection:
-    con = sqlite3.connect(DB_PATH)
-    con.row_factory = sqlite3.Row
-    return con
+def db() -> Connection:
+    if not DATABASE_URL:
+        raise RuntimeError("DATABASE_URL is not set. Add your Supabase Postgres connection string in Render.")
+    return psycopg.connect(DATABASE_URL, row_factory=dict_row)
 
 
 def init_db() -> None:
     with db() as con:
-        con.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS users (
-                username TEXT PRIMARY KEY,
-                gold INTEGER NOT NULL DEFAULT 0,
-                total_catches INTEGER NOT NULL DEFAULT 0,
-                last_fish_at INTEGER NOT NULL DEFAULT 0
-            );
-
-            CREATE TABLE IF NOT EXISTS catches (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                username TEXT NOT NULL,
-                item_name TEXT NOT NULL,
-                kind TEXT NOT NULL,
-                rarity TEXT NOT NULL,
-                weight REAL NOT NULL,
-                gold INTEGER NOT NULL,
-                caught_at INTEGER NOT NULL
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_catches_user ON catches(username);
-            CREATE INDEX IF NOT EXISTS idx_catches_user_item ON catches(username, item_name);
-            """
-        )
+        with con.cursor() as cur:
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS users (
+                    username TEXT PRIMARY KEY,
+                    gold BIGINT NOT NULL DEFAULT 0,
+                    total_catches BIGINT NOT NULL DEFAULT 0,
+                    last_fish_at BIGINT NOT NULL DEFAULT 0
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS catches (
+                    id BIGSERIAL PRIMARY KEY,
+                    username TEXT NOT NULL,
+                    item_name TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    rarity TEXT NOT NULL,
+                    weight DOUBLE PRECISION NOT NULL,
+                    gold BIGINT NOT NULL,
+                    caught_at BIGINT NOT NULL
+                )
+                """
+            )
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_catches_user ON catches(username)")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_catches_user_item ON catches(username, item_name)")
 
 
 @app.on_event("startup")
@@ -279,27 +280,40 @@ def fish(user: str = Query(..., min_length=1, max_length=50)) -> str:
 
     now = int(time.time())
     with db() as con:
-        con.execute(
-            "INSERT OR IGNORE INTO users(username, gold, total_catches, last_fish_at) VALUES(?, 0, 0, 0)",
-            (username,),
-        )
-        row = con.execute("SELECT * FROM users WHERE username = ?", (username,)).fetchone()
-        remaining = COOLDOWN_SECONDS - (now - int(row["last_fish_at"]))
-        if remaining > 0:
-            return f"🎣 @{username}, your line needs {remaining}s before you can cast again."
+        with con.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO users(username, gold, total_catches, last_fish_at)
+                VALUES(%s, 0, 0, 0)
+                ON CONFLICT (username) DO NOTHING
+                """,
+                (username,),
+            )
+            cur.execute("SELECT * FROM users WHERE username = %s", (username,))
+            row = cur.fetchone()
+            remaining = COOLDOWN_SECONDS - (now - int(row["last_fish_at"]))
+            if remaining > 0:
+                return f"🎣 @{username}, your line needs {remaining}s before you can cast again."
 
-        item = select_catch()
-        weight = generate_weight(item)
-        gold = calculate_gold(item, weight)
+            item = select_catch()
+            weight = generate_weight(item)
+            gold = calculate_gold(item, weight)
 
-        con.execute(
-            "INSERT INTO catches(username, item_name, kind, rarity, weight, gold, caught_at) VALUES(?,?,?,?,?,?,?)",
-            (username, item.name, item.kind, item.rarity, weight, gold, now),
-        )
-        con.execute(
-            "UPDATE users SET gold = gold + ?, total_catches = total_catches + 1, last_fish_at = ? WHERE username = ?",
-            (gold, now, username),
-        )
+            cur.execute(
+                """
+                INSERT INTO catches(username, item_name, kind, rarity, weight, gold, caught_at)
+                VALUES(%s, %s, %s, %s, %s, %s, %s)
+                """,
+                (username, item.name, item.kind, item.rarity, weight, gold, now),
+            )
+            cur.execute(
+                """
+                UPDATE users
+                SET gold = gold + %s, total_catches = total_catches + 1, last_fish_at = %s
+                WHERE username = %s
+                """,
+                (gold, now, username),
+            )
 
     if item.kind == "junk":
         return f"🎣 @{username} reeled in {item.emoji} {item.name} ({fmt_weight(weight)}) — somehow worth {gold} gold."
@@ -319,29 +333,32 @@ def inventory(user: str = Query(..., min_length=1, max_length=50)) -> str:
         return "🎒 I couldn't identify that angler."
 
     with db() as con:
-        user_row = con.execute("SELECT * FROM users WHERE username = ?", (username,)).fetchone()
-        if not user_row:
-            return f"🎒 @{username} hasn't caught anything yet. Type !fish to start fishing!"
+        with con.cursor() as cur:
+            cur.execute("SELECT * FROM users WHERE username = %s", (username,))
+            user_row = cur.fetchone()
+            if not user_row:
+                return f"🎒 @{username} hasn't caught anything yet. Type !fish to start fishing!"
 
-        fish_count = con.execute(
-            "SELECT COUNT(*) AS n FROM catches WHERE username = ? AND kind = 'fish'", (username,)
-        ).fetchone()["n"]
-        species = con.execute(
-            "SELECT COUNT(DISTINCT item_name) AS n FROM catches WHERE username = ? AND kind = 'fish'", (username,)
-        ).fetchone()["n"]
-        junk_count = con.execute(
-            "SELECT COUNT(*) AS n FROM catches WHERE username = ? AND kind = 'junk'", (username,)
-        ).fetchone()["n"]
-        best = con.execute(
-            """
-            SELECT item_name, rarity, weight, gold
-            FROM catches
-            WHERE username = ? AND kind = 'fish'
-            ORDER BY gold DESC, weight DESC
-            LIMIT 1
-            """,
-            (username,),
-        ).fetchone()
+            cur.execute("SELECT COUNT(*) AS n FROM catches WHERE username = %s AND kind = 'fish'", (username,))
+            fish_count = cur.fetchone()["n"]
+            cur.execute(
+                "SELECT COUNT(DISTINCT item_name) AS n FROM catches WHERE username = %s AND kind = 'fish'",
+                (username,),
+            )
+            species = cur.fetchone()["n"]
+            cur.execute("SELECT COUNT(*) AS n FROM catches WHERE username = %s AND kind = 'junk'", (username,))
+            junk_count = cur.fetchone()["n"]
+            cur.execute(
+                """
+                SELECT item_name, rarity, weight, gold
+                FROM catches
+                WHERE username = %s AND kind = 'fish'
+                ORDER BY gold DESC, weight DESC
+                LIMIT 1
+                """,
+                (username,),
+            )
+            best = cur.fetchone()
 
     if best:
         best_text = f"🏆 Best: {best['item_name']} {fmt_weight(best['weight'])}"
@@ -361,20 +378,24 @@ def collection(user: str = Query(..., min_length=1, max_length=50)) -> str:
         return "📖 I couldn't identify that angler."
 
     with db() as con:
-        rows = con.execute(
-            """
-            SELECT item_name, rarity, COUNT(*) AS caught
-            FROM catches
-            WHERE username = ? AND kind = 'fish'
-            GROUP BY item_name, rarity
-            ORDER BY caught DESC, item_name ASC
-            LIMIT 8
-            """,
-            (username,),
-        ).fetchall()
-        species = con.execute(
-            "SELECT COUNT(DISTINCT item_name) AS n FROM catches WHERE username = ? AND kind = 'fish'", (username,)
-        ).fetchone()["n"]
+        with con.cursor() as cur:
+            cur.execute(
+                """
+                SELECT item_name, rarity, COUNT(*) AS caught
+                FROM catches
+                WHERE username = %s AND kind = 'fish'
+                GROUP BY item_name, rarity
+                ORDER BY caught DESC, item_name ASC
+                LIMIT 8
+                """,
+                (username,),
+            )
+            rows = cur.fetchall()
+            cur.execute(
+                "SELECT COUNT(DISTINCT item_name) AS n FROM catches WHERE username = %s AND kind = 'fish'",
+                (username,),
+            )
+            species = cur.fetchone()["n"]
 
     if not rows:
         return f"📖 @{username} has discovered 0/100 fish. Type !fish to begin!"
