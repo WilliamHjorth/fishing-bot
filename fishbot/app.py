@@ -13,7 +13,7 @@ from psycopg.rows import dict_row
 import psycopg
 
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-COOLDOWN_SECONDS = int(os.getenv("FISHBOT_COOLDOWN", "15"))
+COOLDOWN_SECONDS = int(os.getenv("FISHBOT_COOLDOWN", "30"))
 
 app = FastAPI(title="StreamElements Fish Bot", version="1.0.0")
 
