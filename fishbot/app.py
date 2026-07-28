@@ -15,7 +15,7 @@ from fastapi.responses import PlainTextResponse
 
 APP_DIR = Path(__file__).resolve().parent
 DB_PATH = Path(os.getenv("FISHBOT_DB", APP_DIR / "fishbot.db"))
-COOLDOWN_SECONDS = int(os.getenv("FISHBOT_COOLDOWN", "15"))
+COOLDOWN_SECONDS = int(os.getenv("FISHBOT_COOLDOWN", "40"))
 
 app = FastAPI(title="StreamElements Fish Bot", version="1.0.0")
 
